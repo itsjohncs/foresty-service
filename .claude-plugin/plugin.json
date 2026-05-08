@@ -1,0 +1,8 @@
+{
+  "name": "foresty",
+  "description": "Worktree dev server infrastructure — stateless Caddy routing, cross-project observability, and project setup",
+  "version": "1.0.0",
+  "author": {
+    "name": "John Sullivan"
+  }
+}

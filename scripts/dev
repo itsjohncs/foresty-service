@@ -402,19 +402,25 @@ fs.writeFileSync(process.argv[2], content);
 
 # --- Main ---
 
+cmd_regenerate() {
+    "$SCRIPT_DIR/generate-caddyfile.sh" 2>&1
+}
+
 case "${1:-}" in
-    status)  cmd_status ;;
-    cleanup) shift; cmd_cleanup "$@" ;;
-    add)     shift; cmd_add "$@" ;;
-    remove)  shift; cmd_remove "$@" ;;
+    status)     cmd_status ;;
+    cleanup)    shift; cmd_cleanup "$@" ;;
+    add)        shift; cmd_add "$@" ;;
+    remove)     shift; cmd_remove "$@" ;;
+    regenerate) cmd_regenerate ;;
     *)
-        echo "Usage: dev {status|cleanup|add|remove}"
+        echo "Usage: dev {status|cleanup|add|remove|regenerate}"
         echo ""
         echo "Commands:"
         echo "  status              Show all worktrees and services across projects"
         echo "  cleanup [--dry-run] Kill stale processes on orphaned ports"
         echo "  add <path>          Register a project"
         echo "  remove <path>       Unregister a project"
+        echo "  regenerate          Rebuild Caddy config and reload"
         exit 1
         ;;
 esac

@@ -151,6 +151,48 @@ console.log(JSON.stringify(routes));
 
     done < <(get_project_paths)
 
+    # Add static routes from static-routes.toml
+    local static_routes_file="${FORESTY_CONFIG_DIR}/static-routes.toml"
+    if [[ -f "$static_routes_file" ]]; then
+        routes=$(node -e "
+const fs = require('fs');
+const routes = JSON.parse(process.argv[1]);
+const content = fs.readFileSync(process.argv[2], 'utf8');
+
+let current = null;
+for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed === '[[routes]]') { current = {}; continue; }
+    const match = trimmed.match(/^(\w+)\s*=\s*\"(.+)\"$/);
+    if (!match || !current) continue;
+    current[match[1]] = match[2];
+    if (current.domain && current.target) {
+        const handle = [{
+            handler: 'reverse_proxy',
+            upstreams: [{ dial: current.target }]
+        }];
+        if (current.path_prefix) {
+            handle.unshift({
+                handler: 'rewrite',
+                uri: current.path_prefix + '{http.request.uri}'
+            });
+        }
+        routes.push({
+            match: [{ host: [current.domain] }],
+            handle: [{
+                handler: 'subroute',
+                routes: [{ handle: handle }]
+            }]
+        });
+        console.error('  Adding static route: ' + current.domain + ' -> ' + current.target + (current.path_prefix || ''));
+        current = null;
+    }
+}
+console.log(JSON.stringify(routes));
+" "$routes" "$static_routes_file")
+    fi
+
     # Assemble full Caddy config with HTTPS (internal CA for *.localhost)
     node -e "
 const routes = JSON.parse(process.argv[1]);
@@ -169,6 +211,7 @@ const config = {
             servers: {
                 foresty: {
                     listen: [':443'],
+                    protocols: ['h1'],
                     routes: routes
                 },
                 redirect: {
