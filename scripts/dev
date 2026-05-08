@@ -1,0 +1,420 @@
+#!/bin/bash
+# Cross-project worktree dev server observability.
+#
+# Usage:
+#   dev status              Show all worktrees and their services across projects
+#   dev cleanup [--dry-run] Kill stale processes (no worktree) and optionally drop orphaned DBs
+#   dev add <path>          Register a project
+#   dev remove <path>       Unregister a project
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+FORESTY_CONFIG_DIR="${HOME}/.config/foresty"
+PROJECTS_FILE="${FORESTY_CONFIG_DIR}/projects.toml"
+
+source "$SCRIPT_DIR/djb2.sh"
+
+# --- Config parsing ---
+
+get_project_paths() {
+    [[ -f "$PROJECTS_FILE" ]] || return
+    node -e "
+const fs = require('fs');
+const content = fs.readFileSync(process.argv[1], 'utf8');
+const match = content.match(/projects\s*=\s*\[([\s\S]*?)\]/);
+if (!match) process.exit(0);
+const paths = match[1].match(/\"([^\"]+)\"/g) || [];
+paths.forEach(p => console.log(p.replace(/\"/g, '').replace(/^~/, process.env.HOME)));
+" "$PROJECTS_FILE"
+}
+
+# Parse .worktree-dev.toml and output key=value lines for shell consumption.
+parse_project_config() {
+    local config_file="$1"
+    node -e "
+const fs = require('fs');
+const content = fs.readFileSync(process.argv[1], 'utf8');
+
+const result = { services: [] };
+let currentService = null;
+for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed === '[[services]]') { currentService = {}; result.services.push(currentService); continue; }
+    const match = trimmed.match(/^(\w+)\s*=\s*(.+)$/);
+    if (!match) continue;
+    let [, key, value] = match;
+    if (value === 'true') value = true;
+    else if (value === 'false') value = false;
+    else if (value.startsWith('\"')) value = value.replace(/^\"|\"$/g, '');
+    else if (value.startsWith('[')) value = JSON.parse(value);
+    else if (!isNaN(value)) value = Number(value);
+    if (currentService) currentService[key] = value;
+    else result[key] = value;
+}
+console.log(JSON.stringify(result));
+" "$config_file"
+}
+
+# --- Port checking ---
+
+# Check if a port has a process listening
+port_alive() {
+    lsof -ti ":$1" > /dev/null 2>&1
+}
+
+# Kill process on a port
+kill_port() {
+    local pids
+    pids=$(lsof -ti ":$1" 2>/dev/null || true)
+    if [[ -n "$pids" ]]; then
+        echo "$pids" | xargs kill 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+# --- Commands ---
+
+cmd_status() {
+    local any_projects=false
+
+    while IFS= read -r project_path; do
+        [[ -z "$project_path" ]] && continue
+        any_projects=true
+
+        local config_file="${project_path}/.worktree-dev.toml"
+        if [[ ! -f "$config_file" ]]; then
+            echo "  Warning: $config_file not found" >&2
+            continue
+        fi
+
+        local config_json
+        config_json=$(parse_project_config "$config_file")
+
+        local domain
+        domain=$(echo "$config_json" | node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('/dev/stdin','utf8')).domain||'')")
+
+        local project_name
+        project_name=$(basename "$project_path")
+
+        # Get worktree names
+        local worktree_names=()
+        while IFS= read -r wt_line; do
+            [[ -z "$wt_line" ]] && continue
+            worktree_names+=("$wt_line")
+        done < <(git -C "$project_path" worktree list --porcelain 2>/dev/null | while IFS= read -r line; do
+            if [[ "$line" == "worktree "* ]]; then
+                local wt_path="${line#worktree }"
+                local main_path
+                main_path=$(git -C "$project_path" worktree list --porcelain | head -1 | sed 's/^worktree //')
+                if [[ "$wt_path" == "$main_path" ]]; then
+                    echo "main"
+                else
+                    basename "$wt_path"
+                fi
+            fi
+        done)
+
+        # Get services info
+        local services_json
+        services_json=$(echo "$config_json" | node -e "
+const c=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));
+console.log(JSON.stringify(c.services||[]));
+")
+
+        echo ""
+        echo "$project_name  (${#worktree_names[@]} worktrees)"
+
+        # Show each worktree
+        for wt_name in "${worktree_names[@]}"; do
+            local port_info=""
+            local all_alive=true
+
+            # Compute ports for each service
+            while IFS= read -r svc_line; do
+                [[ -z "$svc_line" ]] && continue
+                local svc_name svc_min svc_max svc_step svc_offset svc_main_port
+                IFS='|' read -r svc_name svc_min svc_max svc_step svc_offset svc_main_port <<< "$svc_line"
+
+                local port
+                if [[ "$wt_name" == "main" && -n "$svc_main_port" && "$svc_main_port" != "0" ]]; then
+                    port="$svc_main_port"
+                else
+                    port=$(djb2_port "$wt_name" "$svc_min" "$svc_max" "${svc_step:-0}" "${svc_offset:-0}")
+                fi
+
+                if port_alive "$port"; then
+                    port_info+="  :${port} ✓"
+                else
+                    port_info+="  :${port} ✗"
+                    all_alive=false
+                fi
+            done < <(echo "$services_json" | node -e "
+const svcs=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));
+for (const s of svcs) {
+    const min = Array.isArray(s.range) ? s.range[0] : (s.range_min||0);
+    const max = Array.isArray(s.range) ? s.range[1] : (s.range_max||0);
+    console.log([s.name, min, max, s.step||0, s.offset||0, s.main_port||0].join('|'));
+}
+")
+
+            local url
+            if [[ "$wt_name" == "main" ]]; then
+                url="http://${domain}"
+            else
+                url="http://${wt_name}.${domain}"
+            fi
+
+            printf "  %-24s %s   %s\n" "$wt_name" "$port_info" "$url"
+        done
+
+        # Check for stale processes on ports in the service ranges
+        local stale_found=false
+        while IFS= read -r svc_line; do
+            [[ -z "$svc_line" ]] && continue
+            local svc_name svc_min svc_max svc_step
+            IFS='|' read -r svc_name svc_min svc_max svc_step _ _ <<< "$svc_line"
+
+            # Get all listening ports in this range
+            local listening_ports
+            listening_ports=$(lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | awk -v min="$svc_min" -v max="$svc_max" '
+                {
+                    split($9, a, ":");
+                    port = a[length(a)];
+                    if (port+0 >= min+0 && port+0 <= max+0) print port;
+                }
+            ' | sort -un)
+
+            for port in $listening_ports; do
+                # Check if this port belongs to any known worktree
+                local belongs=false
+                for wt_name in "${worktree_names[@]}"; do
+                    local expected_port
+                    if [[ "$wt_name" == "main" ]]; then
+                        # Skip main — it uses fixed ports
+                        continue
+                    fi
+                    expected_port=$(djb2_port "$wt_name" "$svc_min" "$svc_max" "${svc_step:-0}" "0")
+                    if [[ "$port" == "$expected_port" ]]; then
+                        belongs=true
+                        break
+                    fi
+                    # Check offsets too (step-based allocation)
+                    if [[ "${svc_step:-0}" -gt 0 ]]; then
+                        for offset in $(seq 1 $(( svc_step - 1 ))); do
+                            if [[ "$port" == "$(( expected_port + offset ))" ]]; then
+                                belongs=true
+                                break 2
+                            fi
+                        done
+                    fi
+                done
+
+                if [[ "$belongs" == false ]]; then
+                    if [[ "$stale_found" == false ]]; then
+                        stale_found=true
+                    fi
+                    printf "  %-24s  :${port} ⚠ STALE  (no worktree, process on port)\n" ""
+                fi
+            done
+        done < <(echo "$services_json" | node -e "
+const svcs=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));
+for (const s of svcs) {
+    const min = Array.isArray(s.range) ? s.range[0] : (s.range_min||0);
+    const max = Array.isArray(s.range) ? s.range[1] : (s.range_max||0);
+    console.log([s.name, min, max, s.step||0, s.offset||0, s.main_port||0].join('|'));
+}
+")
+
+    done < <(get_project_paths)
+
+    if [[ "$any_projects" == false ]]; then
+        echo "No projects registered. Run: dev add <project-path>"
+    fi
+}
+
+cmd_cleanup() {
+    local dry_run=false
+    if [[ "${1:-}" == "--dry-run" ]]; then
+        dry_run=true
+        echo "Dry run — showing what would be cleaned up:"
+    fi
+
+    local cleaned=0
+
+    while IFS= read -r project_path; do
+        [[ -z "$project_path" ]] && continue
+
+        local config_file="${project_path}/.worktree-dev.toml"
+        [[ -f "$config_file" ]] || continue
+
+        local config_json
+        config_json=$(parse_project_config "$config_file")
+
+        local project_name
+        project_name=$(basename "$project_path")
+
+        # Get worktree names
+        local worktree_names=()
+        while IFS= read -r wt_line; do
+            [[ -z "$wt_line" ]] && continue
+            worktree_names+=("$wt_line")
+        done < <(git -C "$project_path" worktree list --porcelain 2>/dev/null | while IFS= read -r line; do
+            if [[ "$line" == "worktree "* ]]; then
+                local wt_path="${line#worktree }"
+                local main_path
+                main_path=$(git -C "$project_path" worktree list --porcelain | head -1 | sed 's/^worktree //')
+                if [[ "$wt_path" == "$main_path" ]]; then
+                    echo "main"
+                else
+                    basename "$wt_path"
+                fi
+            fi
+        done)
+
+        local services_json
+        services_json=$(echo "$config_json" | node -e "
+const c=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));
+console.log(JSON.stringify(c.services||[]));
+")
+
+        # Scan for stale ports
+        while IFS= read -r svc_line; do
+            [[ -z "$svc_line" ]] && continue
+            local svc_name svc_min svc_max svc_step
+            IFS='|' read -r svc_name svc_min svc_max svc_step _ _ <<< "$svc_line"
+
+            local listening_ports
+            listening_ports=$(lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | awk -v min="$svc_min" -v max="$svc_max" '
+                {
+                    split($9, a, ":");
+                    port = a[length(a)];
+                    if (port+0 >= min+0 && port+0 <= max+0) print port;
+                }
+            ' | sort -un)
+
+            for port in $listening_ports; do
+                local belongs=false
+                for wt_name in "${worktree_names[@]}"; do
+                    [[ "$wt_name" == "main" ]] && continue
+                    local expected_port
+                    expected_port=$(djb2_port "$wt_name" "$svc_min" "$svc_max" "${svc_step:-0}" "0")
+                    if [[ "$port" == "$expected_port" ]]; then
+                        belongs=true; break
+                    fi
+                    if [[ "${svc_step:-0}" -gt 0 ]]; then
+                        for offset in $(seq 1 $(( svc_step - 1 ))); do
+                            if [[ "$port" == "$(( expected_port + offset ))" ]]; then
+                                belongs=true; break 2
+                            fi
+                        done
+                    fi
+                done
+
+                if [[ "$belongs" == false ]]; then
+                    if [[ "$dry_run" == true ]]; then
+                        echo "  Would kill process on :$port ($project_name/$svc_name)"
+                    else
+                        if kill_port "$port"; then
+                            echo "  Killed process on :$port ($project_name/$svc_name)"
+                            cleaned=$((cleaned + 1))
+                        fi
+                    fi
+                fi
+            done
+        done < <(echo "$services_json" | node -e "
+const svcs=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));
+for (const s of svcs) {
+    const min = Array.isArray(s.range) ? s.range[0] : (s.range_min||0);
+    const max = Array.isArray(s.range) ? s.range[1] : (s.range_max||0);
+    console.log([s.name, min, max, s.step||0, s.offset||0, s.main_port||0].join('|'));
+}
+")
+    done < <(get_project_paths)
+
+    if [[ "$dry_run" == false ]]; then
+        if [[ "$cleaned" -eq 0 ]]; then
+            echo "No stale processes found."
+        else
+            echo "Cleaned $cleaned stale process(es)."
+        fi
+    fi
+}
+
+cmd_add() {
+    local path="${1:?Usage: dev add <project-path>}"
+    path=$(cd "$path" && pwd)
+
+    if [[ ! -f "$path/.worktree-dev.toml" ]]; then
+        echo "Warning: $path/.worktree-dev.toml not found." >&2
+        echo "The project won't be routed until this file exists." >&2
+    fi
+
+    mkdir -p "$FORESTY_CONFIG_DIR"
+
+    if [[ ! -f "$PROJECTS_FILE" ]]; then
+        echo "projects = [\"$path\"]" > "$PROJECTS_FILE"
+        echo "Added $path"
+    elif grep -qF "\"$path\"" "$PROJECTS_FILE"; then
+        echo "$path is already registered"
+    else
+        # Add to existing list
+        sed -i '' "s|\]|, \"$path\"\]|" "$PROJECTS_FILE"
+        echo "Added $path"
+    fi
+
+    # Regenerate Caddy config
+    if command -v caddy > /dev/null 2>&1; then
+        "$SCRIPT_DIR/generate-caddyfile.sh" 2>&1
+    fi
+}
+
+cmd_remove() {
+    local path="${1:?Usage: dev remove <project-path>}"
+    path=$(cd "$path" 2>/dev/null && pwd) || path="$1"
+
+    if [[ ! -f "$PROJECTS_FILE" ]]; then
+        echo "No projects registered."
+        return
+    fi
+
+    # Remove from list (handles both with and without trailing comma)
+    node -e "
+const fs = require('fs');
+const path = process.argv[1];
+let content = fs.readFileSync(process.argv[2], 'utf8');
+// Remove the path entry
+content = content.replace(new RegExp(',?\\\\s*\"' + path.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\\\$&') + '\"'), '');
+// Clean up trailing comma before ]
+content = content.replace(/,\s*\]/, ']');
+// Clean up leading comma after [
+content = content.replace(/\[\s*,/, '[');
+fs.writeFileSync(process.argv[2], content);
+" "$path" "$PROJECTS_FILE"
+    echo "Removed $path"
+
+    if command -v caddy > /dev/null 2>&1; then
+        "$SCRIPT_DIR/generate-caddyfile.sh" 2>&1
+    fi
+}
+
+# --- Main ---
+
+case "${1:-}" in
+    status)  cmd_status ;;
+    cleanup) shift; cmd_cleanup "$@" ;;
+    add)     shift; cmd_add "$@" ;;
+    remove)  shift; cmd_remove "$@" ;;
+    *)
+        echo "Usage: dev {status|cleanup|add|remove}"
+        echo ""
+        echo "Commands:"
+        echo "  status              Show all worktrees and services across projects"
+        echo "  cleanup [--dry-run] Kill stale processes on orphaned ports"
+        echo "  add <path>          Register a project"
+        echo "  remove <path>       Unregister a project"
+        exit 1
+        ;;
+esac

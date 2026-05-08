@@ -1,0 +1,24 @@
+# foresty-service project configuration.
+# This file declares how worktree dev servers are routed and managed.
+# See: https://github.com/johnsullivan/foresty-service
+
+domain = "PROJECTNAME.localhost"
+
+# Database config (optional — omit if your project doesn't use per-worktree DBs)
+# db_user = "PROJECTNAME"
+# db_prefix = "PROJECTNAME-"
+# main_db = "PROJECTNAME-data"
+
+# Lifecycle commands (run from project/worktree root)
+start = "scripts/worktree-env.sh start"
+stop = "scripts/worktree-env.sh stop"
+
+# Each [[services]] block defines a service that gets its own subdomain prefix
+# and port range. The hash-router module computes ports deterministically.
+
+[[services]]
+name = "app"
+range = [10000, 27999]
+step = 2
+main_port = 3000
+# backend_tls = true  # Uncomment if your dev server uses HTTPS internally
