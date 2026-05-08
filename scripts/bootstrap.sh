@@ -26,6 +26,33 @@ if ! command -v go &> /dev/null; then
 fi
 echo "  Go: $(go version)"
 
+if ! brew list dnsmasq &>/dev/null; then
+    info "Installing dnsmasq..."
+    brew install dnsmasq
+fi
+echo "  dnsmasq: installed"
+
+# --- dnsmasq for *.localhost (Safari doesn't resolve it natively) ---
+info "Configuring dnsmasq for *.localhost..."
+DNSMASQ_CONF="$(brew --prefix)/etc/dnsmasq.conf"
+DNSMASQ_ENTRY="address=/localhost/127.0.0.1"
+if ! grep -qF "$DNSMASQ_ENTRY" "$DNSMASQ_CONF" 2>/dev/null; then
+    echo "$DNSMASQ_ENTRY" >> "$DNSMASQ_CONF"
+    echo "  Added *.localhost wildcard to dnsmasq"
+else
+    echo "  *.localhost wildcard already configured"
+fi
+
+RESOLVER_FILE="/etc/resolver/localhost"
+if [ ! -f "$RESOLVER_FILE" ]; then
+    info "Creating macOS resolver for .localhost (requires sudo)..."
+    sudo mkdir -p /etc/resolver
+    echo "nameserver 127.0.0.1" | sudo tee "$RESOLVER_FILE" > /dev/null
+fi
+echo "  Resolver: $RESOLVER_FILE"
+
+sudo brew services restart dnsmasq
+
 if ! command -v xcaddy &> /dev/null; then
     info "Installing xcaddy..."
     go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
